@@ -1,0 +1,305 @@
+Subject: winebus: retain native G29 HID and FFB fixes and add optional pedal inversion
+
+Adapted from ave's s8n/wine-g29 commits fc6aa266072260eead359963f3ef99e676adbe04,
+6cd70af6fe2d2846ff1857df00ac55b68d1c63cd, 40dea2066191bd4e6fa7189d604f7148d4b8d2c8,
+255d130c71c8e3fe6aa78c14709057eface954f4 and d6646e428b28e17c22052bf0d0e1f5e9ce54515a.
+Range, field size and single-axis direction fixes are limited to the G29.
+The helper include/g29_pedals.h is copied into dlls/winebus.sys by prepare.py.
+Disabled by default. Configuration is inherited by Wine's device process in
+the game's prefix; restart that prefix before changing the setting.
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+index fbea0cb..dfed0ea 100644
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -55,6 +55,7 @@
+ #include "wine/unixlib.h"
+ 
+ #include "unix_private.h"
++#include "g29_pedals.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -151,6 +152,8 @@ struct sdl_device
+     int effect_state[256];
+     LONG effect_flags;
+     int axis_offset;
++    const int *axis_map; /* SDL axis index -> declared axis slot, NULL = identity */
++    unsigned int invert_pedals;
+ };
+ 
+ static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
+@@ -260,6 +263,22 @@ static const USAGE_AND_PAGE g920_absolute_usages[] =
+     {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_Z},  /* brake */
+     {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_RZ}, /* clutch */
+ };
++/* the G29 exposes its axes as wheel=X, clutch=Y, gas=Z, brake=Rz on Windows,
++ * and SDL orders them wheel, clutch, gas, brake on both the evdev and the
++ * HIDAPI backends. Games that identify axes by their position among the HID
++ * value caps (e.g. Unreal Engine's RawInput path) additionally need the same
++ * declaration order as the real device: hat switch first, then X, Y, Rz, Z.
++ * The axes are declared in that order and SDL axis events are remapped with
++ * g29_axis_map. */
++static const USAGE_AND_PAGE g29_absolute_usages[] =
++{
++    {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_X},  /* wheel */
++    {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_Y},  /* clutch */
++    {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_RZ}, /* brake */
++    {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_Z},  /* gas */
++};
++/* SDL axis index (wheel, clutch, gas, brake) -> g29_absolute_usages slot */
++static const int g29_axis_map[4] = {0, 1, 3, 2};
+ static const USAGE_AND_PAGE absolute_axis_usages[] =
+ {
+     {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_X},
+@@ -292,6 +311,12 @@ static int get_absolute_usages(const struct device_desc *desc, const USAGE_AND_P
+         return ARRAY_SIZE(g920_absolute_usages);
+     }
+ 
++    if (desc->vid == 0x046d && desc->pid == 0xc24f)
++    {
++        *absolute_usages = g29_absolute_usages;
++        return ARRAY_SIZE(g29_absolute_usages);
++    }
++
+     *absolute_usages = absolute_axis_usages;
+     return ARRAY_SIZE(absolute_axis_usages);
+ }
+@@ -365,10 +390,28 @@ static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, cons
+     if (!hid_device_begin_input_report(iface, &physical_usage))
+         return STATUS_NO_MEMORY;
+ 
++    /* G29: match the real device's value-cap order (hat switch before the
++     * axes) so consumers identifying axes by report position see them at the
++     * native indices */
++    if (absolute_usages == g29_absolute_usages)
++    {
++        impl->axis_map = g29_axis_map;
++        if (hat_count && !hid_device_add_hatswitch(iface, hat_count))
++            return STATUS_NO_MEMORY;
++    }
++
++    /* Keep the G29 unsigned fix local to this device. Other joysticks retain
++     * upstream's signed range and 32-bit fields. */
+     for (i = 0; i < axis_count; i++)
+     {
+-        if (!hid_device_add_axes(iface, 1, absolute_usages[i].UsagePage,
+-                                 &absolute_usages[i].Usage, FALSE, -32768, 32767))
++        BOOL added;
++        if (impl->axis_map)
++            added = hid_device_add_axes_size(iface, 1, absolute_usages[i].UsagePage,
++                                             &absolute_usages[i].Usage, FALSE, 0, 65535, 16);
++        else
++            added = hid_device_add_axes(iface, 1, absolute_usages[i].UsagePage,
++                                        &absolute_usages[i].Usage, FALSE, -32768, 32767);
++        if (!added)
+             return STATUS_NO_MEMORY;
+     }
+ 
+@@ -379,7 +422,8 @@ static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, cons
+             return STATUS_NO_MEMORY;
+     }
+ 
+-    if (hat_count && !hid_device_add_hatswitch(iface, hat_count))
++    if (absolute_usages != g29_absolute_usages && hat_count &&
++        !hid_device_add_hatswitch(iface, hat_count))
+         return STATUS_NO_MEMORY;
+ 
+     if (button_count && !hid_device_add_buttons(iface, HID_USAGE_PAGE_BUTTON, 1, button_count))
+@@ -396,7 +440,11 @@ static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, cons
+ 
+     /* Initialize axis in the report */
+     for (i = 0; i < axis_count; i++)
+-        hid_device_set_abs_axis(iface, i, pSDL_JoystickGetAxis(impl->sdl_joystick, i));
++    {
++        int value = pSDL_JoystickGetAxis(impl->sdl_joystick, i);
++        if (impl->axis_map) value = g29_sdl_axis_value(impl->invert_pedals, i, value);
++        hid_device_set_abs_axis(iface, impl->axis_map ? impl->axis_map[i] : i, value);
++    }
+     for (i = 0; i < hat_count; i++)
+         set_hat_value(iface, i, pSDL_JoystickGetHat(impl->sdl_joystick, i));
+ 
+@@ -667,6 +715,14 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
+      * remove 90° to make it match SDL spherical coordinates. */
+     direction = (params->direction[0] + 27000) % 36000;
+ 
++    /* Single-axis devices (wheels): Windows drivers ignore the direction field
++     * and the signed magnitude carries the direction, so games send degenerate
++     * directions. SDL and the Linux kernel scale forces by the direction's
++     * projection onto the axis, which turns those effects into silence. Pin
++     * the direction to the axis (full gain, spherical 0 = polar 90°). */
++    if (impl->axis_map && impl->sdl_haptic && pSDL_HapticNumAxes(impl->sdl_haptic) == 1)
++        direction = 0;
++
+     switch (params->effect_type)
+     {
+     case PID_USAGE_ET_SINE:
+@@ -760,8 +816,13 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
+         break;
+     }
+ 
+-    if (id < 0) impl->effect_ids[index] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
+-    else pSDL_HapticUpdateEffect(impl->sdl_haptic, id, &effect);
++    if (id < 0)
++    {
++        if ((impl->effect_ids[index] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect)) < 0)
++            ERR("SDL_HapticNewEffect failed (type %#x): %s\n", params->effect_type, pSDL_GetError());
++    }
++    else if (pSDL_HapticUpdateEffect(impl->sdl_haptic, id, &effect) < 0)
++        ERR("SDL_HapticUpdateEffect failed (type %#x): %s\n", params->effect_type, pSDL_GetError());
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -837,8 +898,14 @@ static BOOL set_report_from_joystick_event(struct sdl_device *impl, SDL_Event *e
+         case SDL_JOYAXISMOTION:
+         {
+             SDL_JoyAxisEvent *ie = &event->jaxis;
++            int axis = ie->axis, value = ie->value;
+ 
+-            if (!hid_device_set_abs_axis(iface, ie->axis, ie->value)) break;
++            if (impl->axis_map && axis >= 0 && axis < 4)
++            {
++                value = g29_sdl_axis_value(impl->invert_pedals, axis, value);
++                axis = impl->axis_map[axis];
++            }
++            if (!hid_device_set_abs_axis(iface, axis, value)) break;
+             bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+             break;
+         }
+@@ -1033,6 +1100,16 @@ static void sdl_add_device(unsigned int index)
+         impl->id = id;
+         impl->axis_offset = axis_offset;
+ 
++        if (desc.vid == 0x046d && desc.pid == 0xc24f)
++        {
++            const char *value = getenv("G29_INVERT_PEDALS");
++            int valid;
++            impl->invert_pedals = g29_parse_pedals(value, &valid);
++            if (!valid) WARN("Invalid G29_INVERT_PEDALS %s, inversion disabled.\n", debugstr_a(value));
++            TRACE("G29 SDL pedal inversion mask %#x (clutch=1, throttle=2, brake=3 SDL axes).\n",
++                  impl->invert_pedals);
++        }
++
+         if (impl->sdl_controller) status = build_controller_report_descriptor(&impl->unix_device);
+         else status = build_joystick_report_descriptor(&impl->unix_device, &desc);
+         if (status)
+diff --git a/dlls/winebus.sys/hid.c b/dlls/winebus.sys/hid.c
+index 46ad0c6..73bb58a 100644
+--- a/dlls/winebus.sys/hid.c
++++ b/dlls/winebus.sys/hid.c
+@@ -264,8 +264,8 @@ static BOOL hid_device_add_axis_count(struct unix_device *iface, BOOL rel, BYTE
+ 
+     if (!rel && state->rel_axis_count)
+         ERR("absolute axes should be added before relative axes!\n");
+-    else if (state->button_count || state->hatswitch_count)
+-        ERR("axes should be added before buttons or hatswitches!\n");
++    else if (state->button_count)
++        ERR("axes should be added before buttons!\n");
+     else if ((state->bit_size % 8))
+         ERR("axes should be byte aligned, missing padding!\n");
+     else if (state->bit_size + 32 * count > 0x80000)
+@@ -299,8 +299,8 @@ static BOOL hid_device_add_axis_count(struct unix_device *iface, BOOL rel, BYTE
+     return FALSE;
+ }
+ 
+-BOOL hid_device_add_axes(struct unix_device *iface, BYTE count, USAGE usage_page,
+-                         const USAGE *usages, BOOL rel, LONG min, LONG max)
++BOOL hid_device_add_axes_size(struct unix_device *iface, BYTE count, USAGE usage_page,
++                              const USAGE *usages, BOOL rel, LONG min, LONG max, BYTE bits)
+ {
+     struct hid_report_descriptor *desc = &iface->hid_report_descriptor;
+     const BYTE template_begin[] =
+@@ -312,37 +312,62 @@ BOOL hid_device_add_axes(struct unix_device *iface, BYTE count, USAGE usage_page
+     {
+         END_COLLECTION,
+     };
+-    const BYTE template[] =
++    const BYTE template_pad[] =
+     {
+-        LOGICAL_MINIMUM(4, min),
+-        LOGICAL_MAXIMUM(4, max),
+-        REPORT_SIZE(1, 32),
++        REPORT_SIZE(1, 32 - bits),
+         REPORT_COUNT(1, count),
+-        INPUT(1, Data|Var|(rel ? Rel : Abs)),
++        INPUT(1, Cnst|Var|Abs),
+     };
+     int i;
+ 
+-    if (!hid_device_add_axis_count(iface, rel, count, usage_page, usages))
+-        return FALSE;
+-
+-    if (!hid_report_descriptor_append(desc, template_begin, sizeof(template_begin)))
+-        return FALSE;
++    /* unlike upstream, the report state layout here is fixed at 32 bits per
++     * axis; smaller fields are declared at their natural size followed by
++     * constant padding up to 32 bits. Values are written little-endian, so
++     * the data lands in the declared field and the padding stays zero. This
++     * only lines up when fields and pads alternate, i.e. one axis per item. */
++    if (bits < 32 && count != 1) bits = 32;
+ 
+-    for (i = 0; i < count; i++)
+     {
+-        if (!hid_report_descriptor_append_usage(desc, usages[i]))
++        const BYTE template[] =
++        {
++            LOGICAL_MINIMUM(4, min),
++            LOGICAL_MAXIMUM(4, max),
++            REPORT_SIZE(1, bits),
++            REPORT_COUNT(1, count),
++            INPUT(1, Data|Var|(rel ? Rel : Abs)),
++        };
++
++        if (!hid_device_add_axis_count(iface, rel, count, usage_page, usages))
+             return FALSE;
+-    }
+ 
+-    if (!hid_report_descriptor_append(desc, template, sizeof(template)))
+-        return FALSE;
++        if (!hid_report_descriptor_append(desc, template_begin, sizeof(template_begin)))
++            return FALSE;
+ 
+-    if (!hid_report_descriptor_append(desc, template_end, sizeof(template_end)))
+-        return FALSE;
++        for (i = 0; i < count; i++)
++        {
++            if (!hid_report_descriptor_append_usage(desc, usages[i]))
++                return FALSE;
++        }
++
++        if (!hid_report_descriptor_append(desc, template, sizeof(template)))
++            return FALSE;
++
++        if (bits < 32 && !hid_report_descriptor_append(desc, template_pad, sizeof(template_pad)))
++            return FALSE;
++
++        if (!hid_report_descriptor_append(desc, template_end, sizeof(template_end)))
++            return FALSE;
++    }
+ 
+     return TRUE;
+ }
+ 
++BOOL hid_device_add_axes(struct unix_device *iface, BYTE count, USAGE usage_page,
++                         const USAGE *usages, BOOL rel, LONG min, LONG max)
++{
++    return hid_device_add_axes_size(iface, count, usage_page, usages, rel, min, max, 32);
++}
++
+ BOOL hid_device_add_gamepad(struct unix_device *iface)
+ {
+     static const USAGE_AND_PAGE device_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
+diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
+index ba36971..41edf70 100644
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -252,6 +252,8 @@ extern BOOL hid_device_add_buttons(struct unix_device *iface, USAGE usage_page,
+ extern BOOL hid_device_add_hatswitch(struct unix_device *iface, INT count);
+ extern BOOL hid_device_add_axes(struct unix_device *iface, BYTE count, USAGE usage_page,
+                                 const USAGE *usages, BOOL rel, LONG min, LONG max);
++extern BOOL hid_device_add_axes_size(struct unix_device *iface, BYTE count, USAGE usage_page,
++                                     const USAGE *usages, BOOL rel, LONG min, LONG max, BYTE bits);
+ 
+ extern BOOL hid_device_add_gamepad(struct unix_device *iface);
+ extern BOOL hid_device_add_haptics(struct unix_device *iface);

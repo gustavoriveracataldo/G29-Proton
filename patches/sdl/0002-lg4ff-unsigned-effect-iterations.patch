@@ -1,0 +1,11 @@
+--- a/src/haptic/hidapi/SDL_hidapihaptic_lg4ff.c
++++ b/src/haptic/hidapi/SDL_hidapihaptic_lg4ff.c
+@@ -302,7 +302,7 @@
+   Bernat Arlandis <berarma@hotmail.com>
+   `git blame 1a2d5727876dd7befce23d9695924e9446b31c4b hid-lg4ff.c`, https://github.com/berarma/new-lg4ff.git
+ */
+-static int lg4ff_play_effect(struct lg4ff_device *device, SDL_HapticEffectID effect_id, int value)
++static int lg4ff_play_effect(struct lg4ff_device *device, SDL_HapticEffectID effect_id, Uint32 value)
+ {
+     struct lg4ff_effect_state *state;
+     Uint64 now = get_time_ms();

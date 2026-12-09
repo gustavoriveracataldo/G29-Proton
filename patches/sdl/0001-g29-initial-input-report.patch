@@ -1,0 +1,84 @@
+Subject: [PATCH] joystick: hidapi: lg4ff: initialize an idle G29 from its input report
+SPDX-License-Identifier: Zlib
+
+An idle Logitech G29 may not produce any interrupt packets after opening
+hidraw. SDL then exposes zero, unknown initial axis states until a control
+moves. Request one actual input snapshot for G29 only after the SDL joystick
+has been opened. Strip the unnumbered-report ID byte and reuse the existing
+state decoder and force-feedback initialization path.
+
+Make the cached previous report differ before decoding a snapshot, including
+when reopening an unchanged wheel or when an axis is held at zero. If the
+request fails or is short, retain the interrupt fallback without retrying
+control requests on every poll. No output/feature report is introduced.
+
+This local modification is released under SDL's Zlib license; original SDL
+copyright and license notices remain in the source file.
+
+--- a/src/joystick/hidapi/SDL_hidapi_lg4ff.c
++++ b/src/joystick/hidapi/SDL_hidapi_lg4ff.c
+@@ -94,6 +94,7 @@
+ {
+     Uint8 last_report_buf[32];
+     bool initialized;
++    bool initial_report_pending;
+     bool is_ffex;
+     Uint16 range;
+ } SDL_DriverLg4ff_Context;
+@@ -796,6 +797,7 @@
+     int r;
+     Uint8 report_buf[32] = {0};
+     size_t report_size = 0;
++    bool have_initial_report = false;
+     SDL_DriverLg4ff_Context *ctx = (SDL_DriverLg4ff_Context *)device->context;
+ 
+     if (device->num_joysticks > 0) {
+@@ -826,8 +828,34 @@
+             SDL_assert(0);
+     }
+ 
++    /* An idle G29 sends no interrupt report after opening hidraw. Read its
++     * actual current state once, rather than exposing uninitialized axes at
++     * their default center until the user moves a control. The report ID byte
++     * is present in GET_INPUT_REPORT and absent from the interrupt payload. */
++    if (device->product_id == USB_DEVICE_ID_LOGITECH_G29_WHEEL && ctx->initial_report_pending) {
++        Uint8 snapshot[13] = {0};
++        ctx->initial_report_pending = false;
++        r = SDL_hid_get_input_report(device->dev, snapshot, sizeof(snapshot));
++        if (r == (int)sizeof(snapshot) && snapshot[0] == 0) {
++            SDL_memcpy(report_buf, snapshot + 1, report_size);
++            /* The context survives close/reopen. Make every field differ so
++             * the new SDL_Joystick receives even unchanged or zero values. */
++            for (size_t i = 0; i < report_size; ++i) {
++                ctx->last_report_buf[i] = (Uint8)~report_buf[i];
++            }
++            have_initial_report = true;
++        }
++        /* Unsupported snapshots fall back to the normal interrupt path;
++         * do not repeat control requests on subsequent update iterations. */
++    }
++
+     do {
+-        r = SDL_hid_read(device->dev, report_buf, report_size);
++        if (have_initial_report) {
++            r = (int)report_size;
++            have_initial_report = false;
++        } else {
++            r = SDL_hid_read(device->dev, report_buf, report_size);
++        }
+         if (r < 0) {
+             /* Failed to read from controller */
+             HIDAPI_JoystickDisconnected(device, device->joysticks[0]);
+@@ -847,7 +875,12 @@
+ 
+ static bool HIDAPI_DriverLg4ff_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joystick *joystick)
+ {
++    SDL_DriverLg4ff_Context *ctx = (SDL_DriverLg4ff_Context *)device->context;
+     SDL_AssertJoysticksLocked();
++
++    /* Axis storage is allocated after OpenJoystick returns. Seed it during
++     * the next UpdateDevice call, once SDL_GetJoystickFromID succeeds. */
++    ctx->initial_report_pending = (device->product_id == USB_DEVICE_ID_LOGITECH_G29_WHEEL);
+ 
+     // Initialize the joystick capabilities
+     joystick->nhats = 1;

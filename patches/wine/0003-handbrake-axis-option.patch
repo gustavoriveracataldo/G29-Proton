@@ -1,0 +1,156 @@
+Subject: winebus: add an opt-in selected handbrake axis with optional inversion
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -56,6 +56,7 @@
+ 
+ #include "unix_private.h"
+ #include "g29_pedals.h"
++#include "handbrake_axis.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -158,6 +159,9 @@
+     unsigned int invert_pedals;
+     int g29_axis_values[4];
+     BOOL g29_axes_valid;
++    struct handbrake_axis_config handbrake;
++    int handbrake_value;
++    BOOL handbrake_value_valid;
+ };
+ 
+ static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
+@@ -303,7 +307,19 @@
+     return changed;
+ }
+ 
+-static void sync_g29_reports(void)
++static BOOL sync_handbrake_axis(struct sdl_device *impl)
++{
++    int value = handbrake_axis_value(&impl->handbrake,
++                pSDL_JoystickGetAxis(impl->sdl_joystick, impl->handbrake.axis));
++    BOOL changed = !impl->handbrake_value_valid || impl->handbrake_value != value;
++
++    impl->handbrake_value = value;
++    impl->handbrake_value_valid = TRUE;
++    hid_device_set_abs_axis(&impl->unix_device, impl->handbrake.axis - impl->axis_offset, value);
++    return changed;
++}
++
++static void sync_inverted_axis_reports(void)
+ {
+     struct sdl_device *impl;
+ 
+@@ -311,7 +327,12 @@
+     LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
+     {
+         struct hid_device_state *state = &impl->unix_device.hid_device_state;
+-        if (!impl->axis_map || !impl->started || !sync_g29_axes(impl)) continue;
++        BOOL changed;
++        if (!impl->started) continue;
++        if (impl->axis_map) changed = sync_g29_axes(impl);
++        else if (impl->handbrake.enabled) changed = sync_handbrake_axis(impl);
++        else continue;
++        if (!changed) continue;
+         bus_event_queue_input_report(&event_queue, &impl->unix_device, state->report_buf, state->report_len);
+     }
+     pthread_mutex_unlock(&sdl_cs);
+@@ -376,6 +397,12 @@
+         FIXME("More than %zu absolute axes found, ignoring.\n", absolute_usages_count);
+         axis_count = absolute_usages_count;
+     }
++
++    /* Select by the original SDL index, even when Wine splits a joystick. */
++    if (impl->handbrake.enabled &&
++        (impl->handbrake.axis < impl->axis_offset ||
++         impl->handbrake.axis >= impl->axis_offset + axis_count))
++        impl->handbrake.enabled = FALSE;
+ 
+     ball_count = pSDL_JoystickNumBalls(impl->sdl_joystick);
+     if (ball_count > ARRAY_SIZE(relative_axis_usages) / 2)
+@@ -446,6 +473,9 @@
+         if (impl->axis_map)
+             added = hid_device_add_axes_size(iface, 1, absolute_usages[i].UsagePage,
+                                              &absolute_usages[i].Usage, FALSE, 0, 65535, 16);
++        else if (impl->handbrake.enabled && impl->handbrake.axis == i + impl->axis_offset)
++            added = hid_device_add_axes_size(iface, 1, absolute_usages[i].UsagePage,
++                                             &absolute_usages[i].Usage, FALSE, 0, 65535, 16);
+         else
+             added = hid_device_add_axes(iface, 1, absolute_usages[i].UsagePage,
+                                         &absolute_usages[i].Usage, FALSE, -32768, 32767);
+@@ -481,6 +511,9 @@
+     {
+         int value = pSDL_JoystickGetAxis(impl->sdl_joystick, i);
+         if (impl->axis_map) value = g29_sdl_axis_value(impl->invert_pedals, i, value);
++        else if (impl->handbrake.enabled && impl->handbrake.axis == i + impl->axis_offset)
++            value = handbrake_axis_value(&impl->handbrake,
++                    pSDL_JoystickGetAxis(impl->sdl_joystick, impl->handbrake.axis));
+         hid_device_set_abs_axis(iface, impl->axis_map ? impl->axis_map[i] : i, value);
+     }
+     for (i = 0; i < hat_count; i++)
+@@ -945,6 +978,12 @@
+                 bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+                 break;
+             }
++            if (impl->handbrake.enabled && impl->handbrake.axis == axis + impl->axis_offset)
++            {
++                if (sync_handbrake_axis(impl))
++                    bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++                break;
++            }
+             if (!hid_device_set_abs_axis(iface, axis, value)) break;
+             bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+             break;
+@@ -1110,6 +1149,10 @@
+     const char *product, *sdl_serial;
+     char buffer[ARRAY_SIZE(desc.product)];
+     int axis_count, axis_offset;
++    int handbrake_valid;
++    struct handbrake_axis_config handbrake = handbrake_parse_axis(getenv("HANDBRAKE_AXIS"), &handbrake_valid);
++
++    if (!handbrake_valid) WARN("Invalid HANDBRAKE_AXIS, handbrake adjustment disabled.\n");
+ 
+     if ((joystick = pSDL_JoystickOpen(index)) == NULL)
+     {
+@@ -1188,6 +1231,21 @@
+         desc.is_gamepad = (axis_count == 6  && button_count >= 14);
+     }
+ 
++    if (!handbrake_axis_matches(&handbrake, desc.vid, desc.pid, handbrake.axis))
++        handbrake.enabled = FALSE;
++    else if (controller || desc.is_gamepad || handbrake.axis >= axis_count ||
++             (!options->split_controllers && handbrake.axis >= ARRAY_SIZE(absolute_axis_usages)))
++    {
++        WARN("HANDBRAKE_AXIS requires an available generic joystick axis, adjustment disabled.\n");
++        handbrake.enabled = FALSE;
++    }
++    if (handbrake.enabled)
++    {
++        TRACE("Handbrake %04x:%04x SDL axis %u, mode %s.\n", desc.vid, desc.pid,
++              handbrake.axis, handbrake.invert ? "invert" : "normal");
++        pSDL_JoystickUpdate();
++    }
++
+     axis_offset = 0;
+     do
+     {
+@@ -1205,6 +1263,7 @@
+         impl->sdl_controller = controller;
+         impl->id = id;
+         impl->axis_offset = axis_offset;
++        impl->handbrake = handbrake;
+ 
+         if (desc.vid == 0x046d && desc.pid == 0xc24f)
+         {
+@@ -1425,7 +1484,7 @@
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+         if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+         else check_all_devices_effects_state();
+-        sync_g29_reports();
++        sync_inverted_axis_reports();
+     } while (event.type != quit_event);
+ 
+     TRACE("SDL main loop exiting\n");

@@ -1,0 +1,14 @@
+{
+  "checked_on": "2026-11-11",
+  "proton": {
+    "url": "https://github.com/GloriousEggroll/proton-ge-custom.git",
+    "tag": "GE-Proton11-12",
+    "commit": "f85547f0ea51ac356ab42b4de57b927b0044cc85"
+  },
+  "wine": {
+    "url": "https://github.com/ValveSoftware/wine.git",
+    "commit": "fda79a585939fb7512dc220a11249f9ffe825fcf"
+  },
+  "sdk": "registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64:4.0.20260714.251823-0@sha256:6c1789cad862fd8ed9d46d71bbf8752bb7cb2336ab5e9680c0f0e3e7c88d77f1",
+  "build_name": "GE-Proton11-12-G29-pedals"
+}

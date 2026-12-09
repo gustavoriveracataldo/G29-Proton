@@ -1,0 +1,121 @@
+Subject: winebus: synchronize G29 axes when SDL suppresses initial motion events
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -86,6 +86,7 @@
+ MAKE_FUNCPTR(SDL_JoystickNumBalls);
+ MAKE_FUNCPTR(SDL_JoystickNumHats);
+ MAKE_FUNCPTR(SDL_JoystickGetAxis);
++MAKE_FUNCPTR(SDL_JoystickUpdate);
+ MAKE_FUNCPTR(SDL_JoystickGetHat);
+ MAKE_FUNCPTR(SDL_IsGameController);
+ MAKE_FUNCPTR(SDL_GameControllerClose);
+@@ -155,6 +156,8 @@
+     int axis_offset;
+     const int *axis_map; /* SDL axis index -> declared axis slot, NULL = identity */
+     unsigned int invert_pedals;
++    int g29_axis_values[4];
++    BOOL g29_axes_valid;
+ };
+ 
+ static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
+@@ -280,6 +283,40 @@
+ };
+ /* SDL axis index (wheel, clutch, gas, brake) -> g29_absolute_usages slot */
+ static const int g29_axis_map[4] = {0, 1, 3, 2};
++
++/* SDL can record an axis's first value without emitting a motion event.
++ * Read all four current axes so stationary pedals are initialized too. */
++static BOOL sync_g29_axes(struct sdl_device *impl)
++{
++    BOOL changed = !impl->g29_axes_valid;
++    unsigned int axis;
++
++    for (axis = 0; axis < ARRAY_SIZE(impl->g29_axis_values); ++axis)
++    {
++        int value = g29_sdl_axis_value(impl->invert_pedals, axis,
++                                      pSDL_JoystickGetAxis(impl->sdl_joystick, axis));
++        if (impl->g29_axis_values[axis] != value) changed = TRUE;
++        impl->g29_axis_values[axis] = value;
++        hid_device_set_abs_axis(&impl->unix_device, g29_sdl_axis_slot(axis), value);
++    }
++    impl->g29_axes_valid = TRUE;
++    return changed;
++}
++
++static void sync_g29_reports(void)
++{
++    struct sdl_device *impl;
++
++    pthread_mutex_lock(&sdl_cs);
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
++    {
++        struct hid_device_state *state = &impl->unix_device.hid_device_state;
++        if (!impl->axis_map || !impl->started || !sync_g29_axes(impl)) continue;
++        bus_event_queue_input_report(&event_queue, &impl->unix_device, state->report_buf, state->report_len);
++    }
++    pthread_mutex_unlock(&sdl_cs);
++}
++
+ static const USAGE_AND_PAGE absolute_axis_usages[] =
+ {
+     {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_X},
+@@ -504,14 +541,15 @@
+ {
+     struct sdl_device *impl = impl_from_unix_device(iface);
+ 
+-    pSDL_JoystickClose(impl->sdl_joystick);
+-    if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
+-    if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+-
++    /* Stop readers before releasing the SDL handles they use. */
+     pthread_mutex_lock(&sdl_cs);
+     impl->started = FALSE;
+     list_remove(&impl->unix_device.entry);
+     pthread_mutex_unlock(&sdl_cs);
++
++    pSDL_JoystickClose(impl->sdl_joystick);
++    if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
++    if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+ }
+ 
+ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duration_ms,
+@@ -903,8 +941,9 @@
+ 
+             if (impl->axis_map && axis >= 0 && axis < 4)
+             {
+-                value = g29_sdl_axis_value(impl->invert_pedals, axis, value);
+-                axis = impl->axis_map[axis];
++                sync_g29_axes(impl);
++                bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++                break;
+             }
+             if (!hid_device_set_abs_axis(iface, axis, value)) break;
+             bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+@@ -1175,6 +1214,7 @@
+             if (!valid) WARN("Invalid G29_INVERT_PEDALS %s, inversion disabled.\n", debugstr_a(value));
+             TRACE("G29 SDL pedal inversion mask %#x (clutch=1, throttle=2, brake=3 SDL axes).\n",
+                   impl->invert_pedals);
++            pSDL_JoystickUpdate();
+         }
+ 
+         if (impl->sdl_controller) status = build_controller_report_descriptor(&impl->unix_device);
+@@ -1277,6 +1317,7 @@
+     LOAD_FUNCPTR(SDL_JoystickNumBalls);
+     LOAD_FUNCPTR(SDL_JoystickNumHats);
+     LOAD_FUNCPTR(SDL_JoystickGetAxis);
++    LOAD_FUNCPTR(SDL_JoystickUpdate);
+     LOAD_FUNCPTR(SDL_JoystickGetHat);
+     LOAD_FUNCPTR(SDL_IsGameController);
+     LOAD_FUNCPTR(SDL_GameControllerClose);
+@@ -1384,6 +1425,7 @@
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+         if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+         else check_all_devices_effects_state();
++        sync_g29_reports();
+     } while (event.type != quit_event);
+ 
+     TRACE("SDL main loop exiting\n");
